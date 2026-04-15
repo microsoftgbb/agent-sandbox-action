@@ -1,0 +1,169 @@
+name: 'Agent Sandbox'
+description: >-
+  Network-isolated sandbox for AI agents in GitHub Actions.
+  Runs the agent inside a Docker container with all traffic routed
+  through a Squid proxy enforcing a configurable domain allowlist.
+  Inspired by GitHub Next Agentic Workflows (gh-aw) Agent Workflow Firewall.
+author: 'microsoftgbb'
+
+branding:
+  icon: 'lock'
+  color: 'orange'
+
+inputs:
+  command:
+    description: 'The command to run inside the sandbox (e.g., copilot -p "..." --agent my-agent)'
+    required: true
+  allowed-domains:
+    description: 'Newline-separated list of allowed domains. Supports Squid dstdomain syntax (e.g., .example.com matches all subdomains).'
+    required: true
+  output-path:
+    description: 'Path inside the container where the agent writes its output (copied to workspace after execution)'
+    required: false
+    default: 'agent-output.json'
+  workspace-mount:
+    description: 'Host path to mount as /workspace in the container (defaults to GITHUB_WORKSPACE)'
+    required: false
+    default: ''
+  extra-mounts:
+    description: 'Additional volume mounts, one per line in docker -v format (e.g., /host/path:/container/path:ro)'
+    required: false
+    default: ''
+  env-vars:
+    description: 'Environment variables to pass to the agent container, one per line (e.g., GITHUB_TOKEN=${{ secrets.TOKEN }})'
+    required: false
+    default: ''
+  image:
+    description: 'Docker image for the agent container. Override to use a custom image with additional tools.'
+    required: false
+    default: 'ghcr.io/microsoftgbb/agent-sandbox:latest'
+
+outputs:
+  output-path:
+    description: 'Path to the agent output file on the host'
+  proxy-log:
+    description: 'Squid proxy access log (audit trail of all domains the agent contacted)'
+  exit-code:
+    description: 'Exit code of the agent command'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run sandboxed agent
+      id: sandbox
+      shell: bash
+      env:
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_ALLOWED_DOMAINS: ${{ inputs.allowed-domains }}
+        INPUT_OUTPUT_PATH: ${{ inputs.output-path }}
+        INPUT_WORKSPACE_MOUNT: ${{ inputs.workspace-mount }}
+        INPUT_EXTRA_MOUNTS: ${{ inputs.extra-mounts }}
+        INPUT_ENV_VARS: ${{ inputs.env-vars }}
+        INPUT_IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+
+        NETWORK_NAME="agent-net-${GITHUB_RUN_ID}-${RANDOM}"
+        PROXY_CONTAINER="squid-proxy-${GITHUB_RUN_ID}-${RANDOM}"
+        AGENT_CONTAINER="agent-${GITHUB_RUN_ID}-${RANDOM}"
+        ACTION_PATH="${GITHUB_ACTION_PATH}"
+        WORKSPACE="${INPUT_WORKSPACE_MOUNT:-$GITHUB_WORKSPACE}"
+        OUTPUT_DIR="$(mktemp -d)"
+
+        cleanup() {
+          echo "::group::Cleanup"
+          docker rm -f "$PROXY_CONTAINER" 2>/dev/null || true
+          docker rm -f "$AGENT_CONTAINER" 2>/dev/null || true
+          docker network rm "$NETWORK_NAME" 2>/dev/null || true
+          echo "::endgroup::"
+        }
+        trap cleanup EXIT
+
+        # ── Write domain allowlist ──
+        DOMAINS_FILE=$(mktemp)
+        echo "$INPUT_ALLOWED_DOMAINS" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' > "$DOMAINS_FILE"
+
+        echo "::group::Domain allowlist"
+        cat "$DOMAINS_FILE"
+        echo "::endgroup::"
+
+        # ── Create isolated network ──
+        echo "::group::Network setup"
+        docker network create --internal "$NETWORK_NAME"
+        echo "Created isolated network: $NETWORK_NAME"
+        echo "::endgroup::"
+
+        # ── Start Squid proxy ──
+        echo "::group::Proxy setup"
+        docker run -d \
+          --name "$PROXY_CONTAINER" \
+          --network "$NETWORK_NAME" \
+          -v "${ACTION_PATH}/proxy/squid.conf:/etc/squid/squid.conf:ro" \
+          -v "$DOMAINS_FILE:/etc/squid/allowed-domains.txt:ro" \
+          ubuntu/squid:latest
+
+        docker network connect bridge "$PROXY_CONTAINER"
+        sleep 3
+        echo "Squid proxy ready"
+        echo "::endgroup::"
+
+        # ── Build volume mount args ──
+        MOUNT_ARGS="-v ${WORKSPACE}:/workspace:ro -v ${OUTPUT_DIR}:/output:rw"
+
+        if [ -n "$INPUT_EXTRA_MOUNTS" ]; then
+          while IFS= read -r mount; do
+            mount=$(echo "$mount" | xargs)
+            [ -z "$mount" ] && continue
+            MOUNT_ARGS="$MOUNT_ARGS -v $mount"
+          done <<< "$INPUT_EXTRA_MOUNTS"
+        fi
+
+        # ── Build env var args ──
+        ENV_ARGS="-e HTTP_PROXY=http://${PROXY_CONTAINER}:3128 -e HTTPS_PROXY=http://${PROXY_CONTAINER}:3128 -e NO_PROXY=localhost,127.0.0.1"
+
+        if [ -n "$INPUT_ENV_VARS" ]; then
+          while IFS= read -r envvar; do
+            envvar=$(echo "$envvar" | xargs)
+            [ -z "$envvar" ] && continue
+            ENV_ARGS="$ENV_ARGS -e $envvar"
+          done <<< "$INPUT_ENV_VARS"
+        fi
+
+        # ── Run agent ──
+        echo "::group::Agent execution"
+        AGENT_EXIT=0
+        docker run --rm \
+          --name "$AGENT_CONTAINER" \
+          --network "$NETWORK_NAME" \
+          $ENV_ARGS \
+          $MOUNT_ARGS \
+          -w /workspace \
+          "$INPUT_IMAGE" \
+          bash -c "$INPUT_COMMAND; if [ -f /workspace/$INPUT_OUTPUT_PATH ]; then cp /workspace/$INPUT_OUTPUT_PATH /output/; fi" \
+          || AGENT_EXIT=$?
+
+        echo "Agent exited with code: $AGENT_EXIT"
+        echo "::endgroup::"
+
+        # ── Copy output to workspace ──
+        OUTPUT_FILE="${WORKSPACE}/${INPUT_OUTPUT_PATH}"
+        if [ -f "${OUTPUT_DIR}/$(basename "$INPUT_OUTPUT_PATH")" ]; then
+          cp "${OUTPUT_DIR}/$(basename "$INPUT_OUTPUT_PATH")" "$OUTPUT_FILE"
+          echo "Agent output: $OUTPUT_FILE"
+        fi
+
+        # ── Proxy audit log ──
+        echo "::group::Proxy access log (audit trail)"
+        PROXY_LOG=$(docker logs "$PROXY_CONTAINER" 2>&1 | grep -v "cache.log" || true)
+        echo "$PROXY_LOG"
+        echo "::endgroup::"
+
+        # ── Set outputs ──
+        echo "output-path=$OUTPUT_FILE" >> "$GITHUB_OUTPUT"
+        echo "exit-code=$AGENT_EXIT" >> "$GITHUB_OUTPUT"
+
+        PROXY_LOG_FILE=$(mktemp)
+        echo "$PROXY_LOG" > "$PROXY_LOG_FILE"
+        echo "proxy-log=$PROXY_LOG_FILE" >> "$GITHUB_OUTPUT"
+
+        exit $AGENT_EXIT

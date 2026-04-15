@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Validate action.yml
+        run: |
+          python3 -c "
+          import yaml, sys
+          with open('action.yml') as f:
+            data = yaml.safe_load(f)
+          assert 'inputs' in data, 'Missing inputs'
+          assert 'runs' in data, 'Missing runs'
+          print('action.yml is valid')
+          "
+
+      - name: Build agent image
+        run: docker build -t agent-sandbox:test .
+
+      - name: Test proxy config
+        run: |
+          echo "api.github.com" > /tmp/domains.txt
+          docker run -d --name squid-test \
+            -v $PWD/proxy/squid.conf:/etc/squid/squid.conf:ro \
+            -v /tmp/domains.txt:/etc/squid/allowed-domains.txt:ro \
+            ubuntu/squid:latest
+          sleep 3
+          docker logs squid-test 2>&1
+          docker rm -f squid-test
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/microsoftgbb/agent-sandbox
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}
+            type=sha
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
